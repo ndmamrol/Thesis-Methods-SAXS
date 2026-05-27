@@ -1,0 +1,372 @@
+# -*- coding: utf-8 -*-
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+from pathlib import Path
+
+# =========================
+# PATHS
+# =========================
+input_folder = Path(
+ )
+
+output_folder = input_folder / "peak_fits_interactive"
+output_folder.mkdir(exist_ok=True)
+
+summary_csv = output_folder / "saxs_peak_fit_summary_interactive.csv"
+
+# =========================
+# SETTINGS
+# =========================
+y_column = "final_corrected_Iq"
+fit_log_intensity = True
+
+default_q_min = 0.03
+default_q_max = 0.125
+
+show_full_q_min = 0.005
+show_full_q_max = 0.30
+
+# =========================
+# FIT FUNCTION
+# =========================
+def gaussian_linear(q, amp, q0, sigma, m, b):
+    return amp * np.exp(-0.5 * ((q - q0) / sigma) ** 2) + m * q + b
+
+
+def safe_name(name):
+    bad = '<>:"/\\|?*'
+    for ch in bad:
+        name = name.replace(ch, "_")
+    return name
+
+
+def prepare_y(y):
+    if fit_log_intensity:
+        return np.log10(y)
+    return y.copy()
+
+
+def fit_peak(q, y, q_min, q_max):
+    mask = np.isfinite(q) & np.isfinite(y) & (q >= q_min) & (q <= q_max)
+
+    if fit_log_intensity:
+        mask = mask & (y > 0)
+
+    q_fit = q[mask]
+    y_fit_raw = y[mask]
+
+    if len(q_fit) < 10:
+        raise ValueError("Not enough valid points in selected fit range.")
+
+    y_fit = prepare_y(y_fit_raw)
+
+    baseline_guess = np.percentile(y_fit, 10)
+    amp_guess = np.max(y_fit) - baseline_guess
+    q0_guess = q_fit[np.argmax(y_fit)]
+    sigma_guess = max((q_max - q_min) / 8, 1e-4)
+    m_guess = 0
+    b_guess = baseline_guess
+
+    p0 = [amp_guess, q0_guess, sigma_guess, m_guess, b_guess]
+
+    bounds = (
+        [0, q_min, 1e-5, -np.inf, -np.inf],
+        [np.inf, q_max, max(q_max - q_min, 1e-4), np.inf, np.inf],
+    )
+
+    popt, pcov = curve_fit(
+        gaussian_linear,
+        q_fit,
+        y_fit,
+        p0=p0,
+        bounds=bounds,
+        maxfev=20000,
+    )
+
+    y_pred = gaussian_linear(q_fit, *popt)
+
+    ss_res = np.sum((y_fit - y_pred) ** 2)
+    ss_tot = np.sum((y_fit - np.mean(y_fit)) ** 2)
+    r2 = 1 - ss_res / ss_tot if ss_tot != 0 else np.nan
+
+    return q_fit, y_fit, popt, r2
+
+
+# =========================
+# PROCESS FILES
+# =========================
+csv_files = sorted(input_folder.glob("*_kapton_subtracted.csv"))
+results = []
+
+# =========================
+# BUILD INDEX
+# =========================
+sample_list = [
+    f.name.replace("_kapton_subtracted.csv", "")
+    for f in csv_files
+]
+
+print("\nAvailable samples:\n")
+for i, name in enumerate(sample_list):
+    print(f"[{i:03d}] {name}")
+
+print("\nOptions:")
+print("  - Enter a single index (e.g. 5)")
+print("  - Enter a list (e.g. 1,3,10)")
+print("  - Enter a range (e.g. 5-12)")
+print("  - Enter 'all' to process everything")
+
+selection = input("\nSelect samples: ").strip().lower()
+
+# =========================
+# PARSE SELECTION
+# =========================
+if selection == "all":
+    selected_indices = list(range(len(csv_files)))
+
+elif "-" in selection:
+    start, end = selection.split("-")
+    selected_indices = list(range(int(start), int(end) + 1))
+
+elif "," in selection:
+    selected_indices = [int(x.strip()) for x in selection.split(",")]
+
+else:
+    selected_indices = [int(selection)]
+
+# Filter files
+csv_files = [csv_files[i] for i in selected_indices]
+
+print(f"\nProcessing {len(csv_files)} selected samples.\n")
+
+for csv_path in csv_files:
+    sample_name = csv_path.name.replace("_kapton_subtracted.csv", "")
+    print("\n" + "=" * 80)
+    print(f"Sample: {sample_name}")
+
+    df = pd.read_csv(csv_path)
+
+    if "q" not in df.columns or y_column not in df.columns:
+        print(f"Skipping: missing q or {y_column}")
+        results.append({
+            "sample": sample_name,
+            "status": "missing columns",
+        })
+        continue
+
+    q = pd.to_numeric(df["q"], errors="coerce").to_numpy()
+    y = pd.to_numeric(df[y_column], errors="coerce").to_numpy()
+
+    valid = np.isfinite(q) & np.isfinite(y)
+    q = q[valid]
+    y = y[valid]
+
+    if len(q) < 10:
+        print("Skipping: not enough data.")
+        results.append({
+            "sample": sample_name,
+            "status": "not enough data",
+        })
+        continue
+
+    # =========================
+    # SHOW CURVE
+    # =========================
+    plot_mask = np.isfinite(q) & np.isfinite(y) & (q > 0)
+    if fit_log_intensity:
+        plot_mask = plot_mask & (y > 0)
+
+    q_plot = q[plot_mask]
+    y_plot_raw = y[plot_mask]
+
+    if fit_log_intensity:
+        y_plot = np.log10(y_plot_raw)
+        ylabel = f"log10({y_column})"
+    else:
+        y_plot = y_plot_raw
+        ylabel = y_column
+
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.plot(q_plot, y_plot, "k-", lw=1.5)
+    ax.axvspan(default_q_min, default_q_max, alpha=0.15, label="default fit range")
+    ax.set_xscale("log")
+    ax.set_xlabel("q (1/Å)")
+    ax.set_ylabel(ylabel)
+    ax.set_title(
+        f"{sample_name}\n"
+        "Inspect the curve. Close plot, then choose: fit / click / skip."
+    )
+
+    if show_full_q_min is not None and show_full_q_max is not None:
+        ax.set_xlim(show_full_q_min, show_full_q_max)
+
+    ax.legend()
+    plt.tight_layout()
+    plt.show()
+
+    # =========================
+    # USER CHOICE
+    # =========================
+    choice = input(
+        "Enter choice: [f]it default bounds, [c]lick bounds, [s]kip, [q]uit: "
+    ).strip().lower()
+
+    if choice == "q":
+        print("Stopping early.")
+        break
+
+    if choice == "s":
+        print("Skipped.")
+        results.append({
+            "sample": sample_name,
+            "status": "skipped_no_peak",
+            "q_peak_1_per_A": np.nan,
+            "lamellar_spacing_A": np.nan,
+            "lamellar_spacing_nm": np.nan,
+        })
+        continue
+
+    if choice == "c":
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.plot(q_plot, y_plot, "k-", lw=1.5)
+        ax.set_xscale("log")
+        ax.set_xlabel("q (1/Å)")
+        ax.set_ylabel(ylabel)
+        ax.set_title(
+            f"{sample_name}\nClick LEFT and RIGHT bounds around the peak"
+        )
+
+        if show_full_q_min is not None and show_full_q_max is not None:
+            ax.set_xlim(show_full_q_min, show_full_q_max)
+
+        pts = plt.ginput(2, timeout=0)
+        plt.close(fig)
+
+        if len(pts) != 2:
+            print("Did not get two clicks. Skipping.")
+            results.append({
+                "sample": sample_name,
+                "status": "skipped_bad_click",
+                "q_peak_1_per_A": np.nan,
+                "lamellar_spacing_A": np.nan,
+                "lamellar_spacing_nm": np.nan,
+            })
+            continue
+
+        q_min = min(pts[0][0], pts[1][0])
+        q_max = max(pts[0][0], pts[1][0])
+
+    else:
+        q_min = default_q_min
+        q_max = default_q_max
+
+    print(f"Fitting bounds: {q_min:.5f} to {q_max:.5f} 1/Å")
+
+    # =========================
+    # FIT
+    # =========================
+    try:
+        q_fit, y_fit, popt, r2 = fit_peak(q, y, q_min, q_max)
+
+        amp, q_peak, sigma, m, b = popt
+
+        d_angstrom = 2 * np.pi / q_peak
+        d_nm = d_angstrom / 10
+        fwhm_q = 2.355 * sigma
+
+        print(f"q_peak = {q_peak:.5f} 1/Å")
+        print(f"d = {d_angstrom:.2f} Å = {d_nm:.2f} nm")
+        print(f"R² = {r2:.3f}")
+
+        # =========================
+        # SAVE INDIVIDUAL SAMPLE CSV
+        # =========================
+        sample_csv_path = output_folder / f"{safe_name(sample_name)}_peak_fit.csv"
+
+        sample_df = pd.DataFrame([{
+            "sample": sample_name,
+            "status": "fit",
+            "q_peak_1_per_A": q_peak,
+            "lamellar_spacing_A": d_angstrom,
+            "lamellar_spacing_nm": d_nm,
+            "sigma_q": sigma,
+            "fwhm_q": fwhm_q,
+            "amplitude": amp,
+            "baseline_slope": m,
+            "baseline_intercept": b,
+            "r_squared": r2,
+            "fit_log_intensity": fit_log_intensity,
+            "y_column": y_column,
+            "q_fit_min": q_min,
+            "q_fit_max": q_max,
+        }])
+
+        sample_df.to_csv(sample_csv_path, index=False)
+
+        # =========================
+        # SAVE FIT PLOT
+        # =========================
+        q_dense = np.linspace(q_min, q_max, 1000)
+        y_dense_fit = gaussian_linear(q_dense, *popt)
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+
+        ax.plot(q_plot, y_plot, "k-", lw=1, alpha=0.5, label="Full curve")
+        ax.plot(q_fit, y_fit, "o", ms=3, label="Fit data")
+        ax.plot(q_dense, y_dense_fit, "r-", lw=2, label="Gaussian + linear fit")
+        ax.axvline(q_peak, color="blue", ls="--", label=f"q* = {q_peak:.5f} 1/Å")
+        ax.axvspan(q_min, q_max, alpha=0.15, label="fit bounds")
+
+        ax.set_xscale("log")
+        ax.set_xlabel("q (1/Å)")
+        ax.set_ylabel("I(q)")
+        ax.text(
+            0.98, 0.98,
+            f"d = {d_nm:.2f} nm\nR² = {r2:.3f}",
+            transform=ax.transAxes,
+            ha="right",
+            va="top",
+            fontsize=10,
+            bbox=dict(facecolor="white", alpha=0.8, edgecolor="none")
+        )
+
+        if show_full_q_min is not None and show_full_q_max is not None:
+            ax.set_xlim(show_full_q_min, show_full_q_max)
+
+        ax.legend(fontsize=8)
+        plt.tight_layout()
+
+        out_plot = output_folder / f"{safe_name(sample_name)}_interactive_peak_fit.png"
+        plt.savefig(out_plot, dpi=300, bbox_inches="tight")
+        plt.show()
+        plt.close()
+
+    except Exception as e:
+        print(f"Fit failed: {e}")
+        results.append({
+            "sample": sample_name,
+            "status": "fit_failed",
+            "q_peak_1_per_A": np.nan,
+            "lamellar_spacing_A": np.nan,
+            "lamellar_spacing_nm": np.nan,
+            "error": str(e),
+            "fit_log_intensity": fit_log_intensity,
+            "y_column": y_column,
+            "q_fit_min": q_min,
+            "q_fit_max": q_max,
+        })
+
+    # Save after every sample so progress is not lost
+    pd.DataFrame(results).to_csv(summary_csv, index=False)
+
+# =========================
+# SAVE FINAL SUMMARY
+# =========================
+summary = pd.DataFrame(results)
+summary.to_csv(summary_csv, index=False)
+
+print("\nDone.")
+print(f"Saved summary to:\n{summary_csv}")
+print(f"Saved fit plots to:\n{output_folder}")
